@@ -6,6 +6,7 @@
 <title>AUZ — kundalik vocab</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;600;700;800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   :root{
     --bg:#EEF3FC;
@@ -399,6 +400,75 @@ const SEED = [];
 
 let lessons = [];
 let storageAvailable = true;
+
+// ---------- Telegram Cloud Storage integratsiyasi ----------
+const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+let cloudAvailable = !!(tg && tg.CloudStorage);
+const CLOUD_KEY_PREFIX = 'auz-lessons-c';
+const CLOUD_COUNT_KEY = 'auz-lessons-count';
+const CLOUD_CHUNK_SIZE = 3500; // Telegram Cloud Storage har bir key uchun 4096 belgigacha ruxsat beradi
+
+function cloudGetItem(key){
+  return new Promise((resolve) => {
+    if(!cloudAvailable){ resolve(null); return; }
+    try{
+      tg.CloudStorage.getItem(key, (err, value) => resolve(err ? null : (value || null)));
+    }catch(e){ resolve(null); }
+  });
+}
+function cloudSetItem(key, value){
+  return new Promise((resolve) => {
+    if(!cloudAvailable){ resolve(false); return; }
+    try{
+      tg.CloudStorage.setItem(key, value, (err, success) => resolve(!err && success !== false));
+    }catch(e){ resolve(false); }
+  });
+}
+function cloudRemoveItem(key){
+  return new Promise((resolve) => {
+    if(!cloudAvailable){ resolve(false); return; }
+    try{
+      tg.CloudStorage.removeItem(key, (err) => resolve(!err));
+    }catch(e){ resolve(false); }
+  });
+}
+
+async function cloudLoadLessons(){
+  const countStr = await cloudGetItem(CLOUD_COUNT_KEY);
+  const count = parseInt(countStr, 10);
+  if(!count || isNaN(count) || count < 1) return null;
+  let json = '';
+  for(let i=0;i<count;i++){
+    const part = await cloudGetItem(CLOUD_KEY_PREFIX + i);
+    if(part === null) return null;
+    json += part;
+  }
+  try{
+    const parsed = JSON.parse(json);
+    lastCloudChunkCount = count;
+    return parsed;
+  }catch(e){ return null; }
+}
+
+let lastCloudChunkCount = 0;
+async function cloudSaveLessons(json){
+  const chunks = [];
+  for(let i=0; i<json.length; i+=CLOUD_CHUNK_SIZE) chunks.push(json.slice(i, i+CLOUD_CHUNK_SIZE));
+  if(chunks.length === 0) chunks.push('');
+  for(let i=0;i<chunks.length;i++){
+    const ok = await cloudSetItem(CLOUD_KEY_PREFIX + i, chunks[i]);
+    if(!ok){ cloudAvailable = false; return false; }
+  }
+  const okCount = await cloudSetItem(CLOUD_COUNT_KEY, String(chunks.length));
+  if(!okCount){ cloudAvailable = false; return false; }
+  // eski ortiqcha bo'laklarni tozalash
+  if(lastCloudChunkCount > chunks.length){
+    for(let i=chunks.length; i<lastCloudChunkCount; i++) await cloudRemoveItem(CLOUD_KEY_PREFIX + i);
+  }
+  lastCloudChunkCount = chunks.length;
+  return true;
+}
+
 const state = { view:'home', lessonId:null, tab:'words', deleteConfirmId:null,
   match:{cards:[], revealed:[], matched:[], moves:0, lock:false},
   quiz:{pool:[], index:0, score:0, answered:false},
@@ -407,6 +477,16 @@ const state = { view:'home', lessonId:null, tab:'words', deleteConfirmId:null,
   timeattack:{pool:[], index:0, score:0, answered:false, timer:null, timeLeft:0, tooFew:false} };
 
 async function loadLessons(){
+  if(cloudAvailable){
+    try{
+      const cloudData = await cloudLoadLessons();
+      if(cloudData){
+        lessons = cloudData;
+        try{ localStorage.setItem('auz-lessons', JSON.stringify(lessons)); }catch(e){}
+        return;
+      }
+    }catch(e){ cloudAvailable = false; }
+  }
   try{
     const raw = localStorage.getItem('auz-lessons');
     lessons = raw ? JSON.parse(raw) : SEED;
@@ -417,9 +497,17 @@ async function loadLessons(){
 }
 
 async function saveLessons(){
+  const json = JSON.stringify(lessons);
+  if(cloudAvailable){
+    const ok = await cloudSaveLessons(json);
+    if(ok){
+      try{ localStorage.setItem('auz-lessons', json); }catch(e){}
+      return;
+    }
+  }
   if(!storageAvailable) return;
   try{
-    localStorage.setItem('auz-lessons', JSON.stringify(lessons));
+    localStorage.setItem('auz-lessons', json);
   }catch(e){
     storageAvailable = false;
     document.getElementById('storageNote').style.display = 'inline';
@@ -1413,6 +1501,9 @@ try{
 }catch(e){}
 
 (async function init(){
+  if(tg){
+    try{ tg.ready(); tg.expand(); }catch(e){}
+  }
   await loadLessons();
   if(lessons.some(l => l.id === 'namuna')){
     lessons = lessons.filter(l => l.id !== 'namuna');
